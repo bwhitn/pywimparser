@@ -40,6 +40,19 @@ Use `WimParser.parse_backend` to see which backend was used for a parse call.
   - `extract_all()` for an image
   - `extract([...])` for selected paths
 
+## Platform Support
+
+- Packaging:
+  - `pywimparser` is distributed as a pure-Python wheel (`py3-none-any`) plus sdist.
+  - The same wheel is installable on Linux/macOS/Windows for Intel and ARM.
+- CI coverage:
+  - Linux: x64 + arm64
+  - macOS: Intel + Apple Silicon
+  - Windows: x64 + arm64
+- Native `libwim` backend CI:
+  - validated on Linux x64 + arm64
+  - other platforms use the pure-Python fallback unless `libwim` is installed and discoverable
+
 ## Installation
 
 From PyPI:
