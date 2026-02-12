@@ -1,0 +1,4 @@
+include README.md LICENSE THIRD_PARTY_NOTICES.md
+include scripts/build_libwim.sh
+recursive-include src/pywimparser py.typed
+recursive-include tests *.py *.wim *.md
