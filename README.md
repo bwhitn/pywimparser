@@ -81,7 +81,7 @@ After build, point `pywimparser` to the library:
 
 ```bash
 export PYWIMPARSER_WIMLIB_PREFIX="$(pwd)/.vendor/wimlib"
-# or:
+# or provide the platform-specific .so, .dylib, or .dll path:
 export PYWIMPARSER_LIBWIM="$(pwd)/.vendor/wimlib/lib/libwim.so"
 ```
 
@@ -129,13 +129,30 @@ python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
-Run tests:
+Run the complete local quality suite:
 
 ```bash
-python -m unittest discover -s tests -v
+ruff check .
+ruff format --check .
+python -m coverage run -m pytest -q
+python -m coverage report
+python -m bandit -c pyproject.toml -r src
+python -m pip_audit
+python -m fuzz.run_smoke --iterations 10000
 ```
 
-Fixture notes are in `tests/fixtures/README.md`.
+Coverage is branch-aware and enforced at 90% for the portable Python
+implementation. The native binding is validated in dedicated libwim CI jobs.
+Fixture notes are in `tests/fixtures/README.md`; the full workflow is in
+[`CONTRIBUTING.md`](CONTRIBUTING.md), and the latest review evidence is in
+[`AUDIT.md`](AUDIT.md).
+
+For coverage-guided Linux fuzzing:
+
+```bash
+python -m pip install -e ".[fuzz]"
+python -m fuzz.fuzz_parser --seed-corpus tests/fixtures -atheris_runs=20000 -max_len=8192
+```
 
 ## Build Artifacts
 
@@ -148,32 +165,55 @@ python -m build
 ## GitHub Actions / PyPI Readiness
 
 The repository includes workflows for:
-- CI (install package, run tests, build artifacts)
+
+- linting and formatting checks
+- branch-aware tests and coverage enforcement
+- Bandit static analysis and dependency vulnerability auditing
+- portable mutation fuzzing and Linux Atheris coverage-guided fuzzing
+- Python/platform matrices and native libwim integration tests
+- wheel/sdist construction and package validation
 - Publish (build sdist/wheel, publish with trusted publishing)
 
 Before releasing publicly:
+
 - confirm `project.urls` in `pyproject.toml`
 - choose and document your versioning policy
 - configure your PyPI trusted publisher or token flow
 
-Tracked checklist: see `NEXT_STEPS.md`.
-
 ## Public API
 
 Main class:
+
 - `WimParser(path)`
 
 Methods:
+
 - `parse(force_reload=False)`
 - `list_entries(image_index=1)`
 - `extract_all(destination, image_index=1)`
 - `extract(paths, destination, image_index=1)`
 
 Properties:
+
 - `parse_backend`
 - `native_backend_available`
 - `rust_backend_available` (compatibility alias)
 - `extraction_available`
+
+Passing an empty list to `extract()` is an error; use `extract_all()` when full
+archive extraction is intended.
+
+## Security
+
+Treat WIM archives as untrusted data. The pure-Python path validates archive
+paths before writing, rejects pre-existing symlink hops, verifies WIM resource
+hashes, and parses embedded XML with `defusedxml`. WIM SHA-1 identifiers are not
+proof of authenticity, the pure-Python parser reads the archive into memory, and
+native operation depends on the libwim library selected by the environment.
+
+Extract hostile archives with least privilege and application-level size/time
+limits. See [`SECURITY.md`](SECURITY.md) for the threat model and private
+reporting process.
 
 ## License
 

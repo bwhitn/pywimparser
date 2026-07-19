@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-import uuid
-from xml.etree import ElementTree as ET
 
-from .exceptions import InvalidWimError, UnsupportedFeatureError
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
+
+from ._paths import normalize_archive_path, safe_output_path
+from .exceptions import ExtractionError, InvalidWimError, UnsupportedFeatureError
 from .models import (
     WimArchiveMetadata,
     WimFileEntry,
@@ -28,6 +34,8 @@ except Exception:  # noqa: BLE001
 _WIM_SIGNATURE = b"MSWIM\x00\x00\x00"
 _LOOKUP_ENTRY_SIZE = 50
 _FILE_ATTRIBUTE_DIRECTORY = 0x10
+_MAX_DIRECTORY_DEPTH = 256
+_LOGGER = logging.getLogger(__name__)
 
 
 def _native_backend_is_available() -> bool:
@@ -103,6 +111,10 @@ def _parse_header(data: bytes) -> WimHeader:
         raise InvalidWimError("Invalid WIM signature; expected MSWIM")
 
     header_size = _u32(data, 8)
+    if header_size < 148:
+        raise InvalidWimError(
+            f"WIM header size ({header_size}) is smaller than the required 148 bytes"
+        )
     if header_size > len(data):
         raise InvalidWimError(
             f"WIM header size ({header_size}) is larger than file size ({len(data)})"
@@ -162,9 +174,7 @@ def _split_chunked_resource(
     table_entries = chunk_count - 1
     table_size = table_entries * entry_size
     if table_size > len(payload):
-        raise InvalidWimError(
-            "Compressed resource chunk table exceeds payload size"
-        )
+        raise InvalidWimError("Compressed resource chunk table exceeds payload size")
 
     compressed_data = payload[table_size:]
     offsets: list[int] = []
@@ -255,9 +265,15 @@ def _decode_xml_payload(payload: bytes) -> str | None:
         candidates.append(trimmed_utf8)
 
     for blob in candidates:
-        for encoding in ("utf-16", "utf-16-le", "utf-8"):
+        encodings = (
+            ("utf-16", "utf-16-le", "utf-8")
+            if blob.startswith((b"\xff\xfe", b"\xfe\xff"))
+            or blob[:8].count(b"\x00") >= 2
+            else ("utf-8", "utf-16", "utf-16-le")
+        )
+        for encoding in encodings:
             try:
-                text = blob.decode(encoding).strip()
+                text = blob.decode(encoding).strip().rstrip("\x00").strip()
             except UnicodeDecodeError:
                 continue
             if text:
@@ -274,7 +290,7 @@ def _parse_optional_int(raw: str | None) -> int | None:
         return None
 
 
-def _find_text(parent: ET.Element, tag: str) -> str | None:
+def _find_text(parent: Any, tag: str) -> str | None:
     child = parent.find(tag)
     if child is None or child.text is None:
         return None
@@ -282,7 +298,7 @@ def _find_text(parent: ET.Element, tag: str) -> str | None:
     return value or None
 
 
-def _parse_filetime(node: ET.Element | None) -> Any:
+def _parse_filetime(node: Any | None) -> datetime | None:
     if node is None:
         return None
     high = _parse_optional_int(_find_text(node, "HIGHPART"))
@@ -292,7 +308,7 @@ def _parse_filetime(node: ET.Element | None) -> Any:
     return filetime_to_datetime((high << 32) | low)
 
 
-def _element_to_mapping(element: ET.Element) -> Any:
+def _element_to_mapping(element: Any) -> Any:
     children = list(element)
     text = (element.text or "").strip()
 
@@ -324,8 +340,8 @@ def _parse_images(xml_text: str | None) -> list[WimImageMetadata]:
     if not xml_text:
         return []
     try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+        root = DefusedET.fromstring(xml_text, forbid_dtd=True)
+    except (DefusedET.ParseError, DefusedXmlException):
         return []
 
     images: list[WimImageMetadata] = []
@@ -377,6 +393,8 @@ def _parse_lookup_entries(data: bytes, header: WimHeader) -> list[WimLookupEntry
         return []
 
     count = len(payload) // _LOOKUP_ENTRY_SIZE
+    if len(payload) % _LOOKUP_ENTRY_SIZE:
+        raise InvalidWimError("WIM lookup table contains a truncated entry")
     entries: list[WimLookupEntry] = []
 
     for idx in range(count):
@@ -516,7 +534,9 @@ def _merge_images(
     if not secondary_images:
         return primary_images
 
-    merged_by_index: dict[int, WimImageMetadata] = {img.index: img for img in primary_images}
+    merged_by_index: dict[int, WimImageMetadata] = {
+        img.index: img for img in primary_images
+    }
     order = [img.index for img in primary_images]
 
     for secondary in secondary_images:
@@ -540,10 +560,14 @@ def _merge_images(
                 else secondary.directory_count
             ),
             file_count=(
-                primary.file_count if primary.file_count is not None else secondary.file_count
+                primary.file_count
+                if primary.file_count is not None
+                else secondary.file_count
             ),
             total_bytes=(
-                primary.total_bytes if primary.total_bytes is not None else secondary.total_bytes
+                primary.total_bytes
+                if primary.total_bytes is not None
+                else secondary.total_bytes
             ),
             creation_time=primary.creation_time or secondary.creation_time,
             last_modification_time=(
@@ -631,7 +655,12 @@ def _collect_directory_entries(
     entries: list[WimFileEntry],
     files: list[_ExtractableFile],
     visited_dirs: set[int],
+    depth: int = 0,
 ) -> None:
+    if depth > _MAX_DIRECTORY_DEPTH:
+        raise InvalidWimError(
+            f"Directory tree exceeds maximum depth of {_MAX_DIRECTORY_DEPTH}"
+        )
     if directory_offset in visited_dirs:
         return
     visited_dirs.add(directory_offset)
@@ -640,7 +669,10 @@ def _collect_directory_entries(
         if not dir_entry.name:
             continue
 
-        rel_path = f"{parent_path}/{dir_entry.name}" if parent_path else dir_entry.name
+        untrusted_path = (
+            f"{parent_path}/{dir_entry.name}" if parent_path else dir_entry.name
+        )
+        rel_path = normalize_archive_path(untrusted_path)
         is_directory = bool(dir_entry.attributes & _FILE_ATTRIBUTE_DIRECTORY)
 
         lookup_entry = lookup_by_hash.get(dir_entry.hash_hex)
@@ -667,7 +699,9 @@ def _collect_directory_entries(
                 attributes=f"0x{dir_entry.attributes:08x}",
                 method=(
                     "COMPRESSED"
-                    if (lookup_entry is not None and lookup_entry.resource.is_compressed)
+                    if (
+                        lookup_entry is not None and lookup_entry.resource.is_compressed
+                    )
                     else "COPY"
                 )
                 if not is_directory
@@ -687,6 +721,7 @@ def _collect_directory_entries(
                     entries=entries,
                     files=files,
                     visited_dirs=visited_dirs,
+                    depth=depth + 1,
                 )
         elif lookup_entry is not None:
             files.append(
@@ -696,10 +731,6 @@ def _collect_directory_entries(
                     lookup=lookup_entry,
                 )
             )
-
-
-def _normalize_archive_path(path: str) -> str:
-    return path.replace("\\", "/").strip("/")
 
 
 class WimParser:
@@ -781,7 +812,9 @@ class WimParser:
                     )
 
                     xml_text_raw = native_metadata.get("xml")
-                    xml_text = str(xml_text_raw) if isinstance(xml_text_raw, str) else None
+                    xml_text = (
+                        str(xml_text_raw) if isinstance(xml_text_raw, str) else None
+                    )
                     xml_images = _parse_images(xml_text)
                     images = _merge_images(native_images, xml_images)
 
@@ -796,7 +829,10 @@ class WimParser:
                     )
                     return self._metadata
             except Exception:  # noqa: BLE001
-                pass
+                _LOGGER.debug(
+                    "Native metadata parsing failed; using Python fallback",
+                    exc_info=True,
+                )
 
         header = _parse_header(data)
         self._parse_backend = "python"
@@ -909,10 +945,15 @@ class WimParser:
                 listed = _native_backend.list_entries(str(self.path), image_index)
                 if isinstance(listed, list):
                     return [
-                        _entry_from_mapping(item) for item in listed if isinstance(item, dict)
+                        _entry_from_mapping(item)
+                        for item in listed
+                        if isinstance(item, dict)
                     ]
             except Exception:  # noqa: BLE001
-                pass
+                _LOGGER.debug(
+                    "Native directory listing failed; using Python fallback",
+                    exc_info=True,
+                )
 
         return list(self._build_image_tree(image_index=image_index).entries)
 
@@ -929,23 +970,31 @@ class WimParser:
 
         destination_path = Path(destination)
         destination_path.mkdir(parents=True, exist_ok=True)
+        destination_path = destination_path.resolve()
 
         for directory in directories:
-            (destination_path / directory).mkdir(parents=True, exist_ok=True)
+            safe_output_path(destination_path, directory).mkdir(
+                parents=True, exist_ok=True
+            )
 
-        blob_cache: dict[str, bytes] = {}
         for file_ref in files:
-            if file_ref.hash_hex not in blob_cache:
-                blob_cache[file_ref.hash_hex] = _read_resource_payload(
-                    self._raw_data,
-                    header=metadata.header,
-                    resource=file_ref.lookup.resource,
-                    name=f"file:{file_ref.path}",
-                )
+            payload = _read_resource_payload(
+                self._raw_data,
+                header=metadata.header,
+                resource=file_ref.lookup.resource,
+                name=f"file:{file_ref.path}",
+            )
+            expected_hash = file_ref.hash_hex.lower()
+            if expected_hash and expected_hash != ("0" * 40):
+                actual_hash = hashlib.sha1(payload, usedforsecurity=False).hexdigest()
+                if not hmac.compare_digest(actual_hash, expected_hash):
+                    raise InvalidWimError(
+                        f"Resource hash mismatch for archive path: {file_ref.path}"
+                    )
 
-            output_path = destination_path / file_ref.path
+            output_path = safe_output_path(destination_path, file_ref.path)
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(blob_cache[file_ref.hash_hex])
+            output_path.write_bytes(payload)
 
     def extract_all(self, destination: str | Path, *, image_index: int = 1) -> None:
         """Extract all files from an image to ``destination``."""
@@ -960,8 +1009,8 @@ class WimParser:
                     image_index,
                 )
                 return
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:
+                raise ExtractionError("Native libwim extraction failed") from exc
 
         tree = self._build_image_tree(image_index=image_index)
         directories = [entry.path for entry in tree.entries if entry.is_directory]
@@ -977,10 +1026,11 @@ class WimParser:
         """Extract selected archive paths from an image to ``destination``."""
 
         if not paths:
-            self.extract_all(destination, image_index=image_index)
-            return
+            raise InvalidWimError(
+                "No archive paths were provided; use extract_all() explicitly"
+            )
 
-        requested = [_normalize_archive_path(path) for path in paths if path.strip()]
+        requested = [normalize_archive_path(path) for path in paths if path.strip()]
         if not requested:
             raise InvalidWimError("No valid archive paths were provided for extraction")
 
@@ -996,8 +1046,8 @@ class WimParser:
                     requested,
                 )
                 return
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:
+                raise ExtractionError("Native libwim extraction failed") from exc
 
         tree = self._build_image_tree(image_index=image_index)
 

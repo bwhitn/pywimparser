@@ -1,0 +1,1 @@
+"""Fuzzing support for pywimparser."""

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from pywimparser import InvalidWimError, WimParser
 
@@ -51,7 +51,9 @@ class WimParserTests(unittest.TestCase):
         metadata = self.parser.parse()
 
         self.assertGreaterEqual(len(metadata.lookup_entries), 1)
-        self.assertTrue(all(entry.reference_count >= 1 for entry in metadata.lookup_entries))
+        self.assertTrue(
+            all(entry.reference_count >= 1 for entry in metadata.lookup_entries)
+        )
 
     def test_list_entries(self) -> None:
         entries = self.parser.list_entries()

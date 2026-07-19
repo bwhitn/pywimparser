@@ -4,9 +4,15 @@ __pycache__/
 *.so
 *.egg-info/
 .pytest_cache/
+.hypothesis/
 .mypy_cache/
+.ruff_cache/
 build/
 dist/
 .coverage
 htmlcov/
 .vendor/
+/crash-*
+/leak-*
+/oom-*
+/timeout-*

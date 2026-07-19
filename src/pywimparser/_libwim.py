@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import atexit
 import ctypes
-from ctypes.util import find_library
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import threading
 import uuid
+from contextlib import contextmanager, suppress
+from ctypes.util import find_library
+from dataclasses import dataclass
+from pathlib import Path
 
+from ._paths import normalize_archive_path
 
 _WIMLIB_COMPILED_VERSION = "1.14.5"
 
@@ -143,7 +144,9 @@ class _WimlibDirEntry(ctypes.Structure):
 _LookupCb = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.POINTER(_WimlibResourceEntry), ctypes.c_void_p
 )
-_DirCb = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(_WimlibDirEntry), ctypes.c_void_p)
+_DirCb = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.POINTER(_WimlibDirEntry), ctypes.c_void_p
+)
 
 
 def _decode_tchar(value: str | bytes | None) -> str | None:
@@ -164,10 +167,6 @@ def _sha1_hex(raw: ctypes.Array[ctypes.c_uint8]) -> str:
     return bytes(raw).hex()
 
 
-def _normalize_archive_path(path: str) -> str:
-    return path.replace("\\", "/").strip("/")
-
-
 def _decode_xml_bytes(raw: bytes) -> str | None:
     if not raw:
         return None
@@ -185,9 +184,15 @@ def _decode_xml_bytes(raw: bytes) -> str | None:
         candidates.append(trimmed_utf8)
 
     for blob in candidates:
-        for encoding in ("utf-16", "utf-16-le", "utf-8"):
+        encodings = (
+            ("utf-16", "utf-16-le", "utf-8")
+            if blob.startswith((b"\xff\xfe", b"\xfe\xff"))
+            or blob[:8].count(b"\x00") >= 2
+            else ("utf-8", "utf-16", "utf-16-le")
+        )
+        for encoding in encodings:
             try:
-                text = blob.decode(encoding).strip()
+                text = blob.decode(encoding).strip().rstrip("\x00").strip()
             except UnicodeDecodeError:
                 continue
             if text:
@@ -251,7 +256,7 @@ def _free_xml_buffer(ptr: ctypes.c_void_p) -> None:
                 return
             except OSError:
                 continue
-            except Exception:
+            except Exception:  # noqa: BLE001 - never propagate allocator cleanup errors
                 return
     else:
         try:
@@ -259,7 +264,7 @@ def _free_xml_buffer(ptr: ctypes.c_void_p) -> None:
             libc.free.argtypes = [ctypes.c_void_p]
             libc.free.restype = None
             libc.free(ptr)
-        except Exception:
+        except Exception:  # noqa: BLE001 - never propagate allocator cleanup errors
             return
 
 
@@ -411,10 +416,8 @@ def _cleanup_global() -> None:
             return
         if _LOADED is None:
             return
-        try:
+        with suppress(Exception):
             _LOADED.handle.wimlib_global_cleanup()
-        except Exception:
-            pass
         _INITIALIZED = False
 
 
@@ -499,7 +502,9 @@ def _read_xml(lib: ctypes.CDLL, wim: ctypes.POINTER(_WimStruct)) -> str | None:
 def parse_metadata(path: str) -> dict:
     with _opened_wim(path) as (lib, wim):
         info = _WimlibWimInfo()
-        _check(lib, lib.wimlib_get_wim_info(wim, ctypes.byref(info)), "wimlib_get_wim_info")
+        _check(
+            lib, lib.wimlib_get_wim_info(wim, ctypes.byref(info)), "wimlib_get_wim_info"
+        )
 
         header = {
             "signature": "MSWIM",
@@ -542,21 +547,23 @@ def parse_metadata(path: str) -> dict:
             value = lib.wimlib_get_image_property(wim, index, _encode_tchar(name))
             return _decode_tchar(value)
 
+        def image_int_property(index: int, name: str) -> int | None:
+            raw = image_property(index, name)
+            if raw is None:
+                return None
+            try:
+                return int(raw, 0)
+            except ValueError:
+                return None
+
         images: list[dict] = []
         for index in range(1, int(info.image_count) + 1):
             name = image_property(index, "NAME")
             description = image_property(index, "DESCRIPTION")
             display_name = image_property(index, "DISPLAYNAME") or name
-            display_description = image_property(index, "DISPLAYDESCRIPTION") or description
-
-            def parse_int(prop: str) -> int | None:
-                raw = image_property(index, prop)
-                if raw is None:
-                    return None
-                try:
-                    return int(raw, 0)
-                except ValueError:
-                    return None
+            display_description = (
+                image_property(index, "DISPLAYDESCRIPTION") or description
+            )
 
             images.append(
                 {
@@ -565,9 +572,9 @@ def parse_metadata(path: str) -> dict:
                     "description": description,
                     "display_name": display_name,
                     "display_description": display_description,
-                    "directory_count": parse_int("DIRCOUNT"),
-                    "file_count": parse_int("FILECOUNT"),
-                    "total_bytes": parse_int("TOTALBYTES"),
+                    "directory_count": image_int_property(index, "DIRCOUNT"),
+                    "file_count": image_int_property(index, "FILECOUNT"),
+                    "total_bytes": image_int_property(index, "TOTALBYTES"),
                     "creation_time": None,
                     "last_modification_time": None,
                     "version": image_property(index, "WINDOWS/VERSION/BUILD"),
@@ -635,7 +642,7 @@ def list_entries(path: str, image_index: int = 1) -> list[dict]:
             try:
                 entry = entry_ptr.contents
                 full_path = _decode_tchar(entry.full_path) or ""
-                normalized = _normalize_archive_path(full_path)
+                normalized = normalize_archive_path(full_path)
                 if not normalized:
                     return 0
 
@@ -646,7 +653,9 @@ def list_entries(path: str, image_index: int = 1) -> list[dict]:
                 sha1: str | None = None
 
                 if not is_directory:
-                    stream_addr = ctypes.addressof(entry) + ctypes.sizeof(_WimlibDirEntry)
+                    stream_addr = ctypes.addressof(entry) + ctypes.sizeof(
+                        _WimlibDirEntry
+                    )
                     stream = ctypes.cast(
                         stream_addr, ctypes.POINTER(_WimlibStreamEntry)
                     ).contents
@@ -695,7 +704,9 @@ def list_entries(path: str, image_index: int = 1) -> list[dict]:
             None,
         )
         if callback_error:
-            raise _WimLibError(f"directory iteration callback failed: {callback_error[0]}")
+            raise _WimLibError(
+                f"directory iteration callback failed: {callback_error[0]}"
+            )
         _check(lib, code, "wimlib_iterate_dir_tree")
         return rows
 
@@ -715,11 +726,14 @@ def extract_all(path: str, destination: str, image_index: int = 1) -> None:
 
 
 def extract_paths(
-    path: str, destination: str, image_index: int = 1, paths: list[str] | tuple[str, ...] = ()
+    path: str,
+    destination: str,
+    image_index: int = 1,
+    paths: list[str] | tuple[str, ...] = (),
 ) -> None:
     normalized: list[str] = []
     for item in paths:
-        value = _normalize_archive_path(item)
+        value = normalize_archive_path(item)
         if value:
             normalized.append(f"{_WIM_ROOT_PATH}{value}")
     if not normalized:

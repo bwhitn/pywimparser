@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
-import json
 from pathlib import Path
-import sys
 from typing import Any
 
 from .exceptions import WimParserError

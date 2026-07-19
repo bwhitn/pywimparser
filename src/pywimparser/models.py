@@ -39,7 +39,7 @@ class WimResourceHeader:
         size_and_flags: int,
         offset: int,
         uncompressed_size: int,
-    ) -> "WimResourceHeader":
+    ) -> WimResourceHeader:
         return cls(
             size_in_wim=size_and_flags & _RESOURCE_SIZE_MASK,
             offset=offset,
@@ -139,4 +139,7 @@ def filetime_to_datetime(value: int) -> datetime | None:
     if value <= 0:
         return None
     microseconds = value // 10
-    return _FILETIME_EPOCH + timedelta(microseconds=microseconds)
+    try:
+        return _FILETIME_EPOCH + timedelta(microseconds=microseconds)
+    except OverflowError:
+        return None
