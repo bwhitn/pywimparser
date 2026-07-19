@@ -162,6 +162,14 @@ Build wheel + sdist:
 python -m build
 ```
 
+## Releases
+
+Release notes are maintained in [`CHANGELOG.md`](CHANGELOG.md). The project uses
+Semantic Versioning; while the major version is zero, minor releases may include
+intentional compatibility changes and patch releases remain backward-compatible.
+Release tags use `vMAJOR.MINOR.PATCH` and must match the version in
+`pyproject.toml`.
+
 ## GitHub Actions / PyPI Readiness
 
 The repository includes workflows for:
@@ -174,11 +182,8 @@ The repository includes workflows for:
 - wheel/sdist construction and package validation
 - Publish (build sdist/wheel, publish with trusted publishing)
 
-Before releasing publicly:
-
-- confirm `project.urls` in `pyproject.toml`
-- choose and document your versioning policy
-- configure your PyPI trusted publisher or token flow
+Tagged releases verify that the tag matches the package version, validate the
+wheel and sdist, and publish through PyPI trusted publishing.
 
 ## Public API
 
