@@ -22,11 +22,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build wheel and sdist
+      - name: Verify release tag
+        env:
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          package_version="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          expected_tag="v${package_version}"
+          if [[ "${RELEASE_REF_TYPE}" != "tag" || "${RELEASE_REF_NAME}" != "${expected_tag}" ]]; then
+            echo "Release ref ${RELEASE_REF_TYPE}:${RELEASE_REF_NAME} does not match ${expected_tag}." >&2
+            exit 1
+          fi
+
+      - name: Build and validate wheel and sdist
         run: |
           python -m pip install --upgrade pip
-          python -m pip install build
+          python -m pip install build twine
           python -m build
+          python -m twine check dist/*
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

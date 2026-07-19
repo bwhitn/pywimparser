@@ -94,3 +94,21 @@ See `fuzz/README.md` before preserving a crash input or changing the corpus.
 - Run lint, coverage, security, fuzz-smoke, and package checks.
 - Update fixture, security, or third-party notices when applicable.
 - Exclude generated output and unrelated local changes.
+
+## Release process
+
+Releases use Semantic Versioning and tags in the form `vMAJOR.MINOR.PATCH`.
+
+1. Update `project.version` in `pyproject.toml` and add dated release notes to
+   `CHANGELOG.md`.
+2. Run the complete quality and package gates and merge the release-preparation
+   pull request only after CI passes.
+3. Create an annotated tag matching the package version and push that tag.
+4. Confirm the Publish workflow validates and uploads the exact wheel and sdist
+   through PyPI trusted publishing.
+5. Create the GitHub release from the same tag and attach the published
+   artifacts.
+
+Never reuse or move a published release tag. If publication fails before PyPI
+accepts artifacts, fix the workflow on a new commit and create a new patch
+version rather than rewriting a release that users may already have observed.

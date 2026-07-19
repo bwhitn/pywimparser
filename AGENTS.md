@@ -87,11 +87,11 @@ Treat every WIM field, XML node, archive path, and size as attacker-controlled.
 
 ## Documentation and packaging
 
-Update `README.md` for user-visible behavior, `CONTRIBUTING.md` for development
-workflow changes, `SECURITY.md` for security assumptions, `AUDIT.md` for a new
-formal audit, and `THIRD_PARTY_NOTICES.md` for native dependency or licensing
-changes. Validate distributable artifacts when changing packaging or public
-metadata:
+Update `README.md` for user-visible behavior, `CHANGELOG.md` for every release,
+`CONTRIBUTING.md` for development workflow changes, `SECURITY.md` for security
+assumptions, `AUDIT.md` for a new formal audit, and `THIRD_PARTY_NOTICES.md` for
+native dependency or licensing changes. Validate distributable artifacts when
+changing packaging or public metadata:
 
 ```bash
 python -m build

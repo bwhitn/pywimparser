@@ -1,4 +1,4 @@
-include AGENTS.md AUDIT.md CONTRIBUTING.md README.md SECURITY.md LICENSE THIRD_PARTY_NOTICES.md
+include AGENTS.md AUDIT.md CHANGELOG.md CONTRIBUTING.md README.md SECURITY.md LICENSE THIRD_PARTY_NOTICES.md
 include scripts/build_libwim.sh
 recursive-include src/pywimparser py.typed
 recursive-include tests *.py *.wim *.md
